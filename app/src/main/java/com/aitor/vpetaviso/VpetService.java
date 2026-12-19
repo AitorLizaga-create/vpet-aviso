@@ -1,0 +1,334 @@
+package com.aitor.vpetaviso;
+
+import android.annotation.SuppressLint;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothGatt;
+import android.bluetooth.BluetoothGattCallback;
+import android.bluetooth.BluetoothGattCharacteristic;
+import android.bluetooth.BluetoothGattDescriptor;
+import android.bluetooth.BluetoothGattService;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
+import android.bluetooth.le.BluetoothLeScanner;
+import android.bluetooth.le.ScanCallback;
+import android.bluetooth.le.ScanFilter;
+import android.bluetooth.le.ScanResult;
+import android.bluetooth.le.ScanSettings;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.ParcelUuid;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.UUID;
+
+/**
+ * Se queda conectado al vpet por Bluetooth (como la app de un smartwatch) y avisa
+ * con una notificacion cuando el Digimon llama, enferma o muere.
+ */
+@SuppressLint("MissingPermission")
+public class VpetService extends Service {
+    static final UUID SERVICE_UUID = UUID.fromString("6e5a1c00-7d1b-4c2e-9a51-6f1d2e3a4b00");
+    static final UUID STATUS_UUID  = UUID.fromString("6e5a1c01-7d1b-4c2e-9a51-6f1d2e3a4b00");
+    static final UUID CCCD_UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+
+    static final String CH_STATUS = "estado";
+    static final String CH_ALERT  = "avisos";
+    static final int ID_STATUS = 1;
+    static final int ID_ALERT  = 2;
+
+    /** Texto que muestra la pantalla de la app. */
+    static volatile String lastText = "Sin conectar";
+    static volatile boolean running = false;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private BluetoothAdapter adapter;
+    private BluetoothGatt gatt;
+    private boolean scanning = false;
+    private int lastCalling = 0, lastSick = 0, lastDead = 0;
+    private SharedPreferences prefs;
+
+    @Override public IBinder onBind(Intent intent) { return null; }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        prefs = getSharedPreferences("vpet", MODE_PRIVATE);
+        createChannels();
+        BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+        adapter = bm != null ? bm.getAdapter() : null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        Notification n = statusNotification("Buscando tu vpet…");
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(ID_STATUS, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        } else {
+            startForeground(ID_STATUS, n);
+        }
+        running = true;
+        connectOrScan();
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        running = false;
+        stopScan();
+        try { if (gatt != null) { gatt.disconnect(); gatt.close(); } } catch (SecurityException ignored) { }
+        gatt = null;
+        lastText = "Sin conectar";
+        super.onDestroy();
+    }
+
+    // ------------------------------------------------------------------ conexion
+
+    private void connectOrScan() {
+        if (adapter == null || !adapter.isEnabled()) {
+            setStatus("Enciende el Bluetooth del móvil");
+            handler.postDelayed(this::connectOrScan, 10000);
+            return;
+        }
+        String addr = prefs.getString("addr", null);
+        if (addr != null) {
+            // ya lo conocemos: autoConnect espera en segundo plano a que este cerca
+            try {
+                BluetoothDevice dev = adapter.getRemoteDevice(addr);
+                setStatus("Esperando a tu vpet…");
+                gatt = dev.connectGatt(this, true, gattCb, BluetoothDevice.TRANSPORT_LE);
+            } catch (SecurityException | IllegalArgumentException e) {
+                prefs.edit().remove("addr").apply();
+                startScan();
+            }
+        } else {
+            startScan();
+        }
+    }
+
+    private void startScan() {
+        BluetoothLeScanner sc = adapter.getBluetoothLeScanner();
+        if (sc == null) { handler.postDelayed(this::connectOrScan, 5000); return; }
+        ScanFilter f = new ScanFilter.Builder().setServiceUuid(new ParcelUuid(SERVICE_UUID)).build();
+        ScanSettings st = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build();
+        try {
+            sc.startScan(Collections.singletonList(f), st, scanCb);
+            scanning = true;
+            setStatus("Buscando tu vpet… (enciéndelo y acércalo)");
+        } catch (SecurityException e) {
+            setStatus("Falta el permiso de Bluetooth: abre la app y dale a Conectar");
+        }
+    }
+
+    private void stopScan() {
+        if (!scanning || adapter == null) return;
+        try {
+            BluetoothLeScanner sc = adapter.getBluetoothLeScanner();
+            if (sc != null) sc.stopScan(scanCb);
+        } catch (SecurityException ignored) { }
+        scanning = false;
+    }
+
+    private final ScanCallback scanCb = new ScanCallback() {
+        @Override
+        public void onScanResult(int type, ScanResult r) {
+            if (!scanning) return;
+            stopScan();
+            prefs.edit().putString("addr", r.getDevice().getAddress()).apply();
+            try {
+                setStatus("Conectando…");
+                gatt = r.getDevice().connectGatt(VpetService.this, false, gattCb, BluetoothDevice.TRANSPORT_LE);
+            } catch (SecurityException e) {
+                setStatus("Falta el permiso de Bluetooth");
+            }
+        }
+    };
+
+    private final BluetoothGattCallback gattCb = new BluetoothGattCallback() {
+        @Override
+        public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
+            try {
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    setStatus("Conectado, leyendo…");
+                    g.requestMtu(64);
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    setStatus("Vpet fuera de alcance, esperando…");
+                    g.close();
+                    if (gatt == g) gatt = null;
+                    if (running) handler.postDelayed(VpetService.this::connectOrScan, 3000);
+                }
+            } catch (SecurityException ignored) { }
+        }
+
+        @Override
+        public void onMtuChanged(BluetoothGatt g, int mtu, int status) {
+            try { g.discoverServices(); } catch (SecurityException ignored) { }
+        }
+
+        @Override
+        public void onServicesDiscovered(BluetoothGatt g, int status) {
+            BluetoothGattService svc = g.getService(SERVICE_UUID);
+            if (svc == null) { setStatus("Este aparato no es tu vpet"); return; }
+            BluetoothGattCharacteristic c = svc.getCharacteristic(STATUS_UUID);
+            if (c == null) return;
+            try {
+                g.setCharacteristicNotification(c, true);
+                BluetoothGattDescriptor d = c.getDescriptor(CCCD_UUID);
+                if (d != null) {
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                    } else {
+                        d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                        g.writeDescriptor(d);
+                    }
+                } else {
+                    g.readCharacteristic(c);
+                }
+            } catch (SecurityException ignored) { }
+        }
+
+        @Override
+        public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d, int status) {
+            try { g.readCharacteristic(d.getCharacteristic()); } catch (SecurityException ignored) { }
+        }
+
+        // Android 13+
+        @Override
+        public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic c, byte[] value, int status) {
+            handle(value);
+        }
+
+        @Override
+        public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c, byte[] value) {
+            handle(value);
+        }
+
+        // Android 12 o anterior
+        @SuppressWarnings("deprecation")
+        @Override
+        public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
+            if (Build.VERSION.SDK_INT < 33) handle(c.getValue());
+        }
+
+        @SuppressWarnings("deprecation")
+        @Override
+        public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
+            if (Build.VERSION.SDK_INT < 33) handle(c.getValue());
+        }
+    };
+
+    // ------------------------------------------------------------------ datos del vpet
+
+    private static final String[] STAGES = {"Bebé I", "Bebé II", "Infantil", "Adulto", "Perfecto", "Definitivo", "Super Def."};
+
+    private void handle(byte[] v) {
+        if (v == null || v.length < 13 || v[0] != 1) return;
+        int stage = v[2] & 0xff, hunger = v[3], strength = v[4], poops = v[5], sick = v[6];
+        int calling = v[7], level = v[8] & 0xff, mistakes = v[9] & 0xff, hh = v[10], mm = v[11], dead = v[12];
+        String name = new String(v, 13, v.length - 13, StandardCharsets.US_ASCII);
+
+        String st = stage < STAGES.length ? STAGES[stage] : "";
+        StringBuilder sb = new StringBuilder();
+        sb.append(name).append(" (").append(st).append(", nv ").append(level).append(")\n");
+        sb.append("Hambre ").append(hearts(hunger)).append("   Fuerza ").append(hearts(strength)).append('\n');
+        if (poops > 0) sb.append("Cacas: ").append(poops).append('\n');
+        if (sick != 0) sb.append("¡Está enfermo!\n");
+        if (calling != 0) sb.append("¡Te está llamando! ").append(reason(calling)).append('\n');
+        sb.append("Errores: ").append(mistakes).append("   Hora del vpet: ")
+          .append(String.format("%02d:%02d", hh, mm));
+        if (dead != 0) sb = new StringBuilder(name + " ha muerto…");
+        setStatus(sb.toString());
+
+        if (calling != 0 && lastCalling == 0) alert(name + " te llama", reason(calling));
+        if (sick != 0 && lastSick == 0) alert(name + " está enfermo", "Dale la medicina");
+        if (dead != 0 && lastDead == 0) alert(name + " ha muerto", "Empieza con un huevo nuevo");
+        if (calling == 0 && lastCalling != 0 && sick == 0) cancelAlert();
+        lastCalling = calling; lastSick = sick; lastDead = dead;
+    }
+
+    private static String hearts(int n) {
+        StringBuilder s = new StringBuilder();
+        for (int i = 0; i < 4; i++) s.append(i < n ? '♥' : '♡');
+        return s.toString();
+    }
+
+    private static String reason(int calling) {
+        switch (calling) {
+            case 1: return "Tiene hambre";
+            case 2: return "Le falta fuerza: dale proteína";
+            case 3: return "Tiene sueño: apaga la luz";
+            default: return "Atiéndelo";
+        }
+    }
+
+    // ------------------------------------------------------------------ notificaciones
+
+    private void createChannels() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        NotificationChannel s = new NotificationChannel(CH_STATUS, "Estado del vpet", NotificationManager.IMPORTANCE_LOW);
+        s.setShowBadge(false);
+        NotificationChannel a = new NotificationChannel(CH_ALERT, "Avisos del Digimon", NotificationManager.IMPORTANCE_HIGH);
+        a.enableVibration(true);
+        a.setVibrationPattern(new long[]{0, 300, 150, 300, 150, 600});
+        nm.createNotificationChannel(s);
+        nm.createNotificationChannel(a);
+    }
+
+    private PendingIntent openApp() {
+        Intent i = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    private Notification statusNotification(String text) {
+        return new Notification.Builder(this, CH_STATUS)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle("VPet Aviso")
+                .setContentText(text.split("\n")[0])
+                .setStyle(new Notification.BigTextStyle().bigText(text))
+                .setOngoing(true)
+                .setContentIntent(openApp())
+                .build();
+    }
+
+    private void setStatus(String text) {
+        lastText = text;
+        try {
+            getSystemService(NotificationManager.class).notify(ID_STATUS, statusNotification(text));
+        } catch (SecurityException ignored) { }
+    }
+
+    private void alert(String title, String text) {
+        Notification n = new Notification.Builder(this, CH_ALERT)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setCategory(Notification.CATEGORY_ALARM)
+                .setAutoCancel(true)
+                .setContentIntent(openApp())
+                .build();
+        try {
+            getSystemService(NotificationManager.class).notify(ID_ALERT, n);
+        } catch (SecurityException ignored) { }
+    }
+
+    private void cancelAlert() {
+        getSystemService(NotificationManager.class).cancel(ID_ALERT);
+    }
+
+    /** Olvida el vpet guardado (para emparejar otro). */
+    static void forget(Context ctx) {
+        ctx.getSharedPreferences("vpet", MODE_PRIVATE).edit().remove("addr").apply();
+    }
+}

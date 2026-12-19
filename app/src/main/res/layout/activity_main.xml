@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:padding="24dp">
+
+    <TextView android:id="@+id/status"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textSize="20sp" android:lineSpacingExtra="6dp"
+        android:text="Sin conectar" />
+
+    <Button android:id="@+id/btnStart"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="24dp" android:text="Conectar con mi vpet" />
+
+    <Button android:id="@+id/btnStop"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="Dejar de escuchar" />
+
+    <Button android:id="@+id/btnForget"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="Olvidar vpet (buscar otro)" />
+
+    <Button android:id="@+id/btnBattery"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="Ajustes de batería (para que no la cierre)" />
+
+    <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="16dp" android:textSize="14sp"
+        android:text="Deja la app conectada: aunque bloquees el móvil te avisará cuando tu Digimon te llame. Si el móvil cierra la app, quita la optimización de batería para VPet Aviso." />
+</LinearLayout>
