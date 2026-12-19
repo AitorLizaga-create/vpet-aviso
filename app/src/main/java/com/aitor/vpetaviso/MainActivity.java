@@ -45,6 +45,10 @@ public class MainActivity extends Activity {
     private int guideFocus = -1;           // Digimon que se ensena en la guia (-1 = el tuyo)
     private boolean guideFilter = true;
     private FrameLayout overlay;
+    private TextView headName, headEvo, banner;
+    private int shownMsgSeq = -1;
+    private long expectReplyUntil = 0;
+    private int currentTab = 0;
     private StatsView stats;
     private TextView alertsText, settingsStatus;
     private SharedPreferences prefs;
@@ -52,6 +56,11 @@ public class MainActivity extends Activity {
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             stats.invalidate();
+            updateHeader();
+            if (VpetService.vMsgSeq != shownMsgSeq) {
+                if (shownMsgSeq != -1 && System.currentTimeMillis() < expectReplyUntil) showReply(VpetService.vMsg);
+                shownMsgSeq = VpetService.vMsgSeq;
+            }
             String log = VpetService.log(MainActivity.this);
             alertsText.setText(log.isEmpty() ? "Aún no hay avisos.\n\nCuando tu Digimon te llame, enferme o muera, aparecerá aquí." : log);
             settingsStatus.setText(VpetService.lastText);
@@ -108,6 +117,7 @@ public class MainActivity extends Activity {
             return insets;
         });
         setContentView(root);
+        currentTab = -1;
         select(0);
 
         // si ya hay permisos, empieza a escuchar solo al abrir la app
@@ -120,23 +130,88 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------ paginas
 
     private View buildHome() {
+        ScrollView sv = new ScrollView(this);
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
-        VpetView scene = new VpetView(this);
+        l.setPadding(0, (int) (6 * d), 0, (int) (10 * d));
+
+        // cabecera: nombre y tiempo para digievolucionar
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.VERTICAL);
+        head.setPadding((int) (18 * d), (int) (6 * d), (int) (18 * d), (int) (4 * d));
+        headName = new TextView(this);
+        headName.setTextColor(Color.WHITE);
+        headName.setTextSize(26);
+        headName.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        headName.setShadowLayer(12 * d, 0, 0, 0x887FE3B0);
+        headEvo = new TextView(this);
+        headEvo.setTextColor(ACCENT);
+        headEvo.setTextSize(14);
+        headEvo.setTypeface(Typeface.DEFAULT_BOLD);
+        head.addView(headName);
+        head.addView(headEvo);
+        l.addView(head);
+
+        // escena del Digimon (mas pequena) con el cartel de respuesta encima
         FrameLayout sceneBox = new FrameLayout(this);
         GradientDrawable clip = new GradientDrawable();
         clip.setCornerRadius(26 * d);
         clip.setColor(CARD);
+        clip.setStroke((int) (3 * d), 0xFF2C3E66);
         sceneBox.setBackground(clip);
         sceneBox.setClipToOutline(true);
-        sceneBox.addView(scene);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1);
-        lp.setMargins((int) (12 * d), (int) (12 * d), (int) (12 * d), (int) (4 * d));
+        sceneBox.addView(new VpetView(this));
+        banner = new TextView(this);
+        banner.setTextColor(Color.WHITE);
+        banner.setTextSize(16);
+        banner.setTypeface(Typeface.DEFAULT_BOLD);
+        banner.setGravity(Gravity.CENTER);
+        banner.setPadding((int) (18 * d), (int) (8 * d), (int) (18 * d), (int) (8 * d));
+        banner.setBackground(round(0xDD101828, 20));
+        banner.setAlpha(0f);
+        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL | Gravity.TOP);
+        bp.topMargin = (int) (12 * d);
+        sceneBox.addView(banner, bp);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams((int) (300 * d), (int) (210 * d));
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        lp.setMargins(0, (int) (6 * d), 0, (int) (10 * d));
         l.addView(sceneBox, lp);
+
         l.addView(buildActions());
         stats = new StatsView(this);
         l.addView(stats);
-        return l;
+        sv.addView(l);
+        return sv;
+    }
+
+    private void updateHeader() {
+        boolean live = VpetService.connected && VpetService.vId >= 0;
+        String name = live ? VpetService.vName : prefs.getString("lastName", "Tu Digimon");
+        headName.setText(name);
+        String evo;
+        if (!live) evo = VpetService.running ? "Buscando tu vpet…" : "Sin conectar";
+        else if (VpetService.vDead != 0) evo = "Ha muerto…";
+        else if (VpetService.vEvoMin < 0) evo = VpetService.version >= 3 ? "✨ Forma final" : "Actualiza el vpet para ver la evolución";
+        else if (VpetService.vEvoMin == 0) evo = "✨ ¡Va a digievolucionar!";
+        else {
+            int m = VpetService.vEvoMin, dd = m / 1440, hh = (m % 1440) / 60, mm = m % 60;
+            evo = "⏳ Digievoluciona en " + (dd > 0 ? dd + " d " : "") + (hh > 0 || dd > 0 ? hh + " h " : "") + mm + " min";
+        }
+        headEvo.setText(evo);
+    }
+
+    private void showReply(String msg) {
+        if (msg == null || msg.isEmpty()) return;
+        boolean bad = msg.startsWith("No") || msg.startsWith("Esta") || msg.startsWith("Es ") || msg.startsWith("Ocupado")
+                || msg.startsWith("Zona bloq") || msg.startsWith("Aun");
+        if (bad) Sfx.error(this); else if (msg.contains("PERFECTO")) Sfx.fanfare(this); else Sfx.ok(this);
+        banner.setText((bad ? "⚠️ " : "✅ ") + msg);
+        banner.animate().cancel();
+        banner.setTranslationY(-30 * d);
+        banner.animate().alpha(1f).translationY(0).setStartDelay(0).setDuration(220)
+                .setInterpolator(new android.view.animation.OvershootInterpolator(2f))
+                .withEndAction(() -> banner.animate().alpha(0f).setStartDelay(1800).setDuration(400).start())
+                .start();
     }
 
     private View buildAlerts() {
@@ -184,6 +259,16 @@ public class MainActivity extends Activity {
         vib.setOnCheckedChangeListener((btn, on) -> prefs.edit().putBoolean("vibrate", on).apply());
         l.addView(vib, wrap());
 
+        Switch snd = new Switch(this);
+        snd.setText("Sonidos 8 bits");
+        snd.setTextColor(Color.WHITE);
+        snd.setTextSize(16);
+        snd.setChecked(prefs.getBoolean("sounds", true));
+        snd.setPadding((int) (16 * d), (int) (14 * d), (int) (16 * d), (int) (14 * d));
+        snd.setBackground(round(CARD, 14));
+        snd.setOnCheckedChangeListener((btn, on) -> { prefs.edit().putBoolean("sounds", on).apply(); if (on) Sfx.ok(this); });
+        l.addView(snd, wrap());
+
         l.addView(button("🔔 Probar un aviso", 0xFF2E5B8A, v -> VpetService.testAlert(this)));
         l.addView(button("Notificaciones de la app", 0xFF3B4A6B, v -> {
             Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
@@ -205,15 +290,34 @@ public class MainActivity extends Activity {
     private View buildNav() {
         LinearLayout nav = new LinearLayout(this);
         nav.setBackgroundColor(CARD);
-        String[] names = {"🏠\nInicio", "🗺️\nMapa", "📖\nGuía", "🔔\nAvisos", "⚙️\nAjustes"};
+        String[] icons = {"home", "map", "book", "bell", "gear"};
+        String[] names = {"Inicio", "Mapa", "Guía", "Avisos", "Ajustes"};
         for (int i = 0; i < 5; i++) {
-            TextView tv = new TextView(this);
-            tv.setText(names[i]);
-            tv.setGravity(Gravity.CENTER);
-            tv.setTextSize(12);
-            tv.setTypeface(Typeface.DEFAULT_BOLD);
             final int idx = i;
-            tv.setOnClickListener(v -> select(idx));
+            final String ic = icons[i];
+            TextView tv = new TextView(this) {
+                @Override protected void onDraw(android.graphics.Canvas c) {
+                    float w = getWidth(), h = getHeight(), s = h * 0.42f;
+                    if (currentTab == idx) {
+                        android.graphics.Paint g = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                        g.setColor(0x337FE3B0);
+                        c.drawRoundRect(new android.graphics.RectF(w * 0.12f, h * 0.08f, w * 0.88f, h * 0.92f), 16 * d, 16 * d, g);
+                    }
+                    Icons.draw(c, ic, new android.graphics.RectF(w / 2 - s / 2, h * 0.1f, w / 2 + s / 2, h * 0.1f + s));
+                    super.onDraw(c);
+                }
+            };
+            tv.setText(names[i]);
+            tv.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
+            tv.setPadding(0, 0, 0, (int) (8 * d));
+            tv.setTextSize(11);
+            tv.setTypeface(Typeface.DEFAULT_BOLD);
+            tv.setOnClickListener(v -> {
+                if (currentTab != idx) Sfx.tab(this);
+                v.setScaleX(0.85f); v.setScaleY(0.85f);
+                v.animate().scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(new android.view.animation.OvershootInterpolator(3f)).start();
+                select(idx);
+            });
             tabs[i] = tv;
             nav.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
         }
@@ -222,50 +326,58 @@ public class MainActivity extends Activity {
 
     private void select(int i) {
         View[] pages = {pageHome, pageMap, pageGuide, pageAlerts, pageSettings};
+        boolean changed = i != currentTab;
+        currentTab = i;
         for (int k = 0; k < 5; k++) {
-            pages[k].setVisibility(k == i ? View.VISIBLE : View.GONE);
+            if (k == i) {
+                pages[k].setVisibility(View.VISIBLE);
+                if (changed) {   // transicion: aparece subiendo un poco
+                    pages[k].setAlpha(0f);
+                    pages[k].setTranslationY(24 * d);
+                    pages[k].animate().alpha(1f).translationY(0).setDuration(240).start();
+                }
+            } else pages[k].setVisibility(View.GONE);
             tabs[k].setTextColor(k == i ? ACCENT : TEXT2);
+            tabs[k].invalidate();
         }
     }
 
     // ------------------------------------------------------------------ acciones (mandan ordenes al vpet)
 
     private View buildActions() {
-        HorizontalScrollView hs = new HorizontalScrollView(this);
-        hs.setHorizontalScrollBarEnabled(false);
-        LinearLayout row = new LinearLayout(this);
-        row.setPadding((int) (8 * d), (int) (6 * d), (int) (8 * d), 0);
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        grid.setPadding((int) (10 * d), 0, (int) (10 * d), 0);
         Object[][] acts = {
-                {"🍖", "Comer", (Runnable) () -> act((byte) 2)},
-                {"💊", "Vitamina", (Runnable) () -> act((byte) 3)},
-                {"🏋️", "Entrenar", (Runnable) this::showTrain},
-                {"💉", "Curar", (Runnable) () -> act((byte) 5)},
-                {"💡", "Luz", (Runnable) () -> act((byte) 6, (byte) (VpetService.vLights != 0 ? 0 : 1))},
-                {"🧹", "Limpiar", (Runnable) () -> act((byte) 7)},
-                {"⚔️", "Pelear", (Runnable) this::showBattle},
+                {"meat", "Comer", 0xFFFF8A5B, 0xFFB8412A, (Runnable) () -> act((byte) 2)},
+                {"pill", "Vitamina", 0xFFFF6FA0, 0xFFA02458, (Runnable) () -> act((byte) 3)},
+                {"dumbbell", "Entrenar", 0xFF6C8CFF, 0xFF2A3F9E, (Runnable) this::showTrain},
+                {"heal", "Curar", 0xFF4FD68C, 0xFF1C7A4A, (Runnable) () -> act((byte) 5)},
+                {"bulb", "Luz", 0xFFFFC94D, 0xFFB57A12, (Runnable) () -> act((byte) 6, (byte) (VpetService.vLights != 0 ? 0 : 1))},
+                {"broom", "Limpiar", 0xFF4CC3D9, 0xFF1D6F86, (Runnable) () -> act((byte) 7)},
+                {"swords", "Pelear", 0xFFFF5A5F, 0xFF9B1F2F, (Runnable) this::showBattle},
+                {"map", "Zonas", 0xFFB68CFF, 0xFF5B34B5, (Runnable) () -> select(1)},
         };
-        for (Object[] a : acts) {
-            TextView b = new TextView(this);
-            b.setText(a[0] + "\n" + a[1]);
-            b.setGravity(Gravity.CENTER);
-            b.setTextColor(Color.WHITE);
-            b.setTextSize(13);
-            b.setTypeface(Typeface.DEFAULT_BOLD);
-            b.setBackground(round(CARD, 18));
-            b.setPadding((int) (14 * d), (int) (10 * d), (int) (14 * d), (int) (10 * d));
-            final Runnable r = (Runnable) a[2];
-            b.setOnClickListener(v -> r.run());
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams((int) (78 * d), ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.setMargins((int) (4 * d), 0, (int) (4 * d), 0);
-            row.addView(b, lp);
+        LinearLayout row = null;
+        for (int i = 0; i < acts.length; i++) {
+            if (i % 4 == 0) {
+                row = new LinearLayout(this);
+                grid.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (int) (88 * d)));
+            }
+            Object[] a = acts[i];
+            GameButton gb = new GameButton(this, (String) a[0], (String) a[1], (int) a[2], (int) a[3]);
+            gb.onPress((Runnable) a[4]);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1);
+            lp.setMargins((int) (4 * d), (int) (4 * d), (int) (4 * d), (int) (4 * d));
+            row.addView(gb, lp);
         }
-        hs.addView(row);
-        return hs;
+        return grid;
     }
 
     /** Manda la orden; si no se puede, explica por que. */
     private boolean act(byte... cmd) {
-        if (VpetService.send(cmd)) return true;
+        if (VpetService.send(cmd)) { expectReplyUntil = System.currentTimeMillis() + 5000; return true; }
+        Sfx.error(this);
         String why = !VpetService.connected ? "El vpet no está conectado"
                 : "Sube el firmware nuevo al vpet para usar esto";
         Toast.makeText(this, why, Toast.LENGTH_SHORT).show();
@@ -283,6 +395,7 @@ public class MainActivity extends Activity {
         overlay.setOnClickListener(v -> overlay.setVisibility(View.GONE));     // tocar fuera = cancelar
         tv.setListener(power -> {
             overlay.setVisibility(View.GONE);
+            if (power == 4) Sfx.fanfare(this);
             act((byte) 4, (byte) power);
         });
     }
