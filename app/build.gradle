@@ -14,11 +14,20 @@ android {
         versionName "1.1"
     }
 
+    // clave fija del proyecto: asi cada APK nuevo se instala encima del anterior sin desinstalar
+    signingConfigs {
+        casera {
+            storeFile file('vpet-aviso.keystore')
+            storePassword 'vpetaviso'
+            keyAlias 'vpet'
+            keyPassword 'vpetaviso'
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
-            // firmada con la clave de depuracion para poder instalarla directamente (APK casero)
-            signingConfig signingConfigs.debug
+            signingConfig signingConfigs.casera
         }
     }
 
