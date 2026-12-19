@@ -42,6 +42,7 @@ import java.util.UUID;
 public class VpetService extends Service {
     static final UUID SERVICE_UUID = UUID.fromString("6e5a1c00-7d1b-4c2e-9a51-6f1d2e3a4b00");
     static final UUID STATUS_UUID  = UUID.fromString("6e5a1c01-7d1b-4c2e-9a51-6f1d2e3a4b00");
+    static final UUID CMD_UUID     = UUID.fromString("6e5a1c02-7d1b-4c2e-9a51-6f1d2e3a4b00");
     static final UUID CCCD_UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
     static final String CH_STATUS = "estado";
@@ -57,6 +58,12 @@ public class VpetService extends Service {
     // ultimo estado recibido del vpet (para dibujarlo en la app)
     static volatile int vId = -1, vStage, vHunger, vStrength, vPoops, vSick, vCalling, vLevel, vMistakes, vHour = -1, vMin, vDead;
     static volatile String vName = "";
+    static volatile int vHomeBg = 9, vArea = 0, vAreaUnl = 0, vLights = 1, vAsleep = 0, vBattery = 255;
+    static volatile int version = 0;          // 2 = el vpet acepta ordenes
+    private static VpetService instance;
+    // las ordenes se mandan de una en una (Bluetooth no admite dos escrituras a la vez)
+    private final java.util.ArrayDeque<byte[]> outbox = new java.util.ArrayDeque<>();
+    private boolean writing = false;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private BluetoothAdapter adapter;
@@ -70,6 +77,7 @@ public class VpetService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        instance = this;
         prefs = getSharedPreferences("vpet", MODE_PRIVATE);
         createChannels();
         BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
@@ -93,6 +101,7 @@ public class VpetService extends Service {
     public void onDestroy() {
         running = false;
         connected = false;
+        instance = null;
         handler.removeCallbacksAndMessages(null);
         stopScan();
         try { if (gatt != null) { gatt.disconnect(); gatt.close(); } } catch (SecurityException ignored) { }
@@ -186,6 +195,7 @@ public class VpetService extends Service {
                     g.requestMtu(64);
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     connected = false;
+                    handler.post(() -> { outbox.clear(); writing = false; });
                     setStatus("Vpet fuera de alcance o apagado, buscando…");
                     g.close();
                     if (gatt == g) gatt = null;
@@ -231,6 +241,12 @@ public class VpetService extends Service {
         @Override
         public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic c, byte[] value, int status) {
             handle(value);
+            syncTime();
+        }
+
+        @Override
+        public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
+            handler.post(() -> { writing = false; flush(); });
         }
 
         @Override
@@ -242,7 +258,7 @@ public class VpetService extends Service {
         @SuppressWarnings("deprecation")
         @Override
         public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
-            if (Build.VERSION.SDK_INT < 33) handle(c.getValue());
+            if (Build.VERSION.SDK_INT < 33) { handle(c.getValue()); syncTime(); }
         }
 
         @SuppressWarnings("deprecation")
@@ -257,10 +273,17 @@ public class VpetService extends Service {
     private static final String[] STAGES = {"Bebé I", "Bebé II", "Infantil", "Adulto", "Perfecto", "Definitivo", "Super Def."};
 
     private void handle(byte[] v) {
-        if (v == null || v.length < 13 || v[0] != 1) return;
+        if (v == null || v.length < 13 || (v[0] != 1 && v[0] != 2)) return;
+        version = v[0];
         int stage = v[2] & 0xff, hunger = v[3], strength = v[4], poops = v[5], sick = v[6];
         int calling = v[7], level = v[8] & 0xff, mistakes = v[9] & 0xff, hh = v[10], mm = v[11], dead = v[12];
-        String name = new String(v, 13, v.length - 13, StandardCharsets.US_ASCII);
+        int nameAt = 13;
+        if (v[0] == 2 && v.length >= 19) {
+            vHomeBg = v[13] & 0xff; vArea = v[14] & 0xff; vAreaUnl = v[15] & 0xff; vLights = v[16]; vAsleep = v[17];
+            vBattery = v[18] & 0xff;
+            nameAt = 19;
+        }
+        String name = new String(v, nameAt, v.length - nameAt, StandardCharsets.US_ASCII);
 
         vId = v[1] & 0xff; vStage = stage; vHunger = hunger; vStrength = strength; vPoops = poops; vSick = sick;
         vCalling = calling; vLevel = level; vMistakes = mistakes; vHour = hh; vMin = mm; vDead = dead; vName = name;
@@ -372,6 +395,43 @@ public class VpetService extends Service {
     /** Olvida el vpet guardado (para emparejar otro). */
     static void forget(Context ctx) {
         ctx.getSharedPreferences("vpet", MODE_PRIVATE).edit().remove("addr").apply();
+    }
+
+    // ------------------------------------------------------------------ ordenes al vpet
+
+    /** Manda una orden al vpet (comer, entrenar...). Devuelve false si no esta conectado. */
+    static boolean send(byte... cmd) {
+        VpetService s = instance;
+        if (s == null || !connected || version < 2) return false;
+        s.handler.post(() -> { s.outbox.add(cmd); s.flush(); });
+        return true;
+    }
+
+    private void flush() {
+        if (writing || outbox.isEmpty() || gatt == null) return;
+        BluetoothGattService svc = gatt.getService(SERVICE_UUID);
+        BluetoothGattCharacteristic c = svc != null ? svc.getCharacteristic(CMD_UUID) : null;
+        if (c == null) { outbox.clear(); return; }
+        byte[] data = outbox.poll();
+        try {
+            writing = true;
+            if (Build.VERSION.SDK_INT >= 33) {
+                gatt.writeCharacteristic(c, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+            } else {
+                c.setValue(data);
+                c.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+                gatt.writeCharacteristic(c);
+            }
+        } catch (SecurityException e) { writing = false; }
+        handler.postDelayed(() -> { if (writing) { writing = false; flush(); } }, 1500);   // por si no contesta
+    }
+
+    /** Pone el reloj del vpet con la hora del movil. */
+    private void syncTime() {
+        if (version < 2) return;
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        send((byte) 1, (byte) cal.get(java.util.Calendar.HOUR_OF_DAY), (byte) cal.get(java.util.Calendar.MINUTE),
+                (byte) cal.get(java.util.Calendar.SECOND));
     }
 
     static String log(Context ctx) {

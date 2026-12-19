@@ -43,6 +43,11 @@ public class StatsView extends View {
         if (live) {
             t.setTextAlign(Paint.Align.RIGHT); t.setTextSize(20 * d); t.setColor(0xFFFFE066);
             c.drawText(String.format("%02d:%02d", VpetService.vHour, VpetService.vMin), w - 28 * d, 48 * d, t);
+            if (VpetService.vBattery <= 100) {
+                t.setTextSize(13 * d);
+                t.setColor(VpetService.vBattery > 50 ? 0xFF7FE3B0 : (VpetService.vBattery > 20 ? 0xFFFFE066 : 0xFFFF8A80));
+                c.drawText("🔋 " + VpetService.vBattery + "%", w - 28 * d, 68 * d, t);
+            }
         }
 
         int hunger = live ? VpetService.vHunger : 0, str = live ? VpetService.vStrength : 0, err = live ? VpetService.vMistakes : 0;

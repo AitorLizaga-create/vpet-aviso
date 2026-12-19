@@ -18,7 +18,11 @@ import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.app.AlertDialog;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.Toast;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
@@ -34,8 +38,13 @@ public class MainActivity extends Activity {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private float d;
-    private View pageHome, pageAlerts, pageSettings;
-    private final TextView[] tabs = new TextView[3];
+    private View pageHome, pageAlerts, pageSettings, pageMap, pageGuide;
+    private final TextView[] tabs = new TextView[5];
+    private LinearLayout mapList, guideList;
+    private int mapShownArea = -1, mapShownUnl = -1, guideShownFor = -2;
+    private int guideFocus = -1;           // Digimon que se ensena en la guia (-1 = el tuyo)
+    private boolean guideFilter = true;
+    private FrameLayout overlay;
     private StatsView stats;
     private TextView alertsText, settingsStatus;
     private SharedPreferences prefs;
@@ -46,6 +55,8 @@ public class MainActivity extends Activity {
             String log = VpetService.log(MainActivity.this);
             alertsText.setText(log.isEmpty() ? "Aún no hay avisos.\n\nCuando tu Digimon te llame, enferme o muera, aparecerá aquí." : log);
             settingsStatus.setText(VpetService.lastText);
+            if (VpetService.vArea != mapShownArea || VpetService.vAreaUnl != mapShownUnl) buildMapList();
+            if (guideFocus < 0 && guideFilter && VpetService.vId != guideShownFor) buildGuideList();
             handler.postDelayed(this, 700);
         }
     };
@@ -65,12 +76,21 @@ public class MainActivity extends Activity {
 
         FrameLayout content = new FrameLayout(this);
         root.addView(content, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        Assets.load(this);
         pageHome = buildHome();
+        pageMap = buildMap();
+        pageGuide = buildGuide();
         pageAlerts = buildAlerts();
         pageSettings = buildSettings();
         content.addView(pageHome);
+        content.addView(pageMap);
+        content.addView(pageGuide);
         content.addView(pageAlerts);
         content.addView(pageSettings);
+        overlay = new FrameLayout(this);
+        overlay.setVisibility(View.GONE);
+        overlay.setBackgroundColor(0xAA000000);
+        content.addView(overlay);
 
         root.addView(buildNav(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (int) (64 * d)));
         // Android 15 dibuja la app por debajo de las barras del sistema: dejamos su hueco arriba y abajo
@@ -113,6 +133,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1);
         lp.setMargins((int) (12 * d), (int) (12 * d), (int) (12 * d), (int) (4 * d));
         l.addView(sceneBox, lp);
+        l.addView(buildActions());
         stats = new StatsView(this);
         l.addView(stats);
         return l;
@@ -179,12 +200,12 @@ public class MainActivity extends Activity {
     private View buildNav() {
         LinearLayout nav = new LinearLayout(this);
         nav.setBackgroundColor(CARD);
-        String[] names = {"🏠  Inicio", "🔔  Avisos", "⚙️  Ajustes"};
-        for (int i = 0; i < 3; i++) {
+        String[] names = {"🏠\nInicio", "🗺️\nMapa", "📖\nGuía", "🔔\nAvisos", "⚙️\nAjustes"};
+        for (int i = 0; i < 5; i++) {
             TextView tv = new TextView(this);
             tv.setText(names[i]);
             tv.setGravity(Gravity.CENTER);
-            tv.setTextSize(15);
+            tv.setTextSize(12);
             tv.setTypeface(Typeface.DEFAULT_BOLD);
             final int idx = i;
             tv.setOnClickListener(v -> select(idx));
@@ -195,10 +216,304 @@ public class MainActivity extends Activity {
     }
 
     private void select(int i) {
-        pageHome.setVisibility(i == 0 ? View.VISIBLE : View.GONE);
-        pageAlerts.setVisibility(i == 1 ? View.VISIBLE : View.GONE);
-        pageSettings.setVisibility(i == 2 ? View.VISIBLE : View.GONE);
-        for (int k = 0; k < 3; k++) tabs[k].setTextColor(k == i ? ACCENT : TEXT2);
+        View[] pages = {pageHome, pageMap, pageGuide, pageAlerts, pageSettings};
+        for (int k = 0; k < 5; k++) {
+            pages[k].setVisibility(k == i ? View.VISIBLE : View.GONE);
+            tabs[k].setTextColor(k == i ? ACCENT : TEXT2);
+        }
+    }
+
+    // ------------------------------------------------------------------ acciones (mandan ordenes al vpet)
+
+    private View buildActions() {
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setPadding((int) (8 * d), (int) (6 * d), (int) (8 * d), 0);
+        Object[][] acts = {
+                {"🍖", "Comer", (Runnable) () -> act((byte) 2)},
+                {"💊", "Vitamina", (Runnable) () -> act((byte) 3)},
+                {"🏋️", "Entrenar", (Runnable) this::showTrain},
+                {"💉", "Curar", (Runnable) () -> act((byte) 5)},
+                {"💡", "Luz", (Runnable) () -> act((byte) 6, (byte) (VpetService.vLights != 0 ? 0 : 1))},
+                {"🧹", "Limpiar", (Runnable) () -> act((byte) 7)},
+                {"⚔️", "Pelear", (Runnable) this::showBattle},
+        };
+        for (Object[] a : acts) {
+            TextView b = new TextView(this);
+            b.setText(a[0] + "\n" + a[1]);
+            b.setGravity(Gravity.CENTER);
+            b.setTextColor(Color.WHITE);
+            b.setTextSize(13);
+            b.setTypeface(Typeface.DEFAULT_BOLD);
+            b.setBackground(round(CARD, 18));
+            b.setPadding((int) (14 * d), (int) (10 * d), (int) (14 * d), (int) (10 * d));
+            final Runnable r = (Runnable) a[2];
+            b.setOnClickListener(v -> r.run());
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams((int) (78 * d), ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMargins((int) (4 * d), 0, (int) (4 * d), 0);
+            row.addView(b, lp);
+        }
+        hs.addView(row);
+        return hs;
+    }
+
+    /** Manda la orden; si no se puede, explica por que. */
+    private boolean act(byte... cmd) {
+        if (VpetService.send(cmd)) return true;
+        String why = !VpetService.connected ? "El vpet no está conectado"
+                : "Sube el firmware nuevo al vpet para usar esto";
+        Toast.makeText(this, why, Toast.LENGTH_SHORT).show();
+        return false;
+    }
+
+    private void showTrain() {
+        if (!VpetService.connected || VpetService.version < 2) { act((byte) 4, (byte) 1); return; }
+        overlay.removeAllViews();
+        TrainView tv = new TrainView(this);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (int) (360 * d), Gravity.CENTER);
+        lp.setMargins((int) (16 * d), 0, (int) (16 * d), 0);
+        overlay.addView(tv, lp);
+        overlay.setVisibility(View.VISIBLE);
+        overlay.setOnClickListener(v -> overlay.setVisibility(View.GONE));     // tocar fuera = cancelar
+        tv.setListener(power -> {
+            overlay.setVisibility(View.GONE);
+            act((byte) 4, (byte) power);
+        });
+    }
+
+    private void showBattle() {
+        String[] opts = {"Combate libre", "Combate en tu zona (" + areaName(VpetService.vArea) + ")", "Contra el móvil de un amigo (próximamente)"};
+        new AlertDialog.Builder(this)
+                .setTitle("¿Contra quién?")
+                .setItems(opts, (dlg, which) -> {
+                    if (which == 0) act((byte) 9, (byte) 0);
+                    else if (which == 1) act((byte) 9, (byte) 1);
+                    else Toast.makeText(this, "Lo terminamos más adelante 😉", Toast.LENGTH_SHORT).show();
+                })
+                .show();
+    }
+
+    private String areaName(int i) { return i >= 0 && i < Assets.areas.size() ? Assets.areas.get(i).name : "?"; }
+
+    // ------------------------------------------------------------------ mapa de zonas
+
+    private View buildMap() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout l = column();
+        l.addView(title("Mapa"));
+        TextView help = new TextView(this);
+        help.setTextColor(TEXT2);
+        help.setTextSize(13);
+        help.setText("Toca una zona para llevar a tu Digimon. Las zonas se desbloquean al vencer al jefe de la anterior.");
+        help.setPadding((int) (4 * d), 0, 0, (int) (8 * d));
+        l.addView(help);
+        mapList = new LinearLayout(this);
+        mapList.setOrientation(LinearLayout.VERTICAL);
+        l.addView(mapList);
+        sv.addView(l);
+        buildMapList();
+        return sv;
+    }
+
+    private void buildMapList() {
+        if (mapList == null) return;
+        mapShownArea = VpetService.vArea; mapShownUnl = VpetService.vAreaUnl;
+        mapList.removeAllViews();
+        boolean live = VpetService.connected && VpetService.version >= 2;
+        for (int i = 0; i < Assets.areas.size(); i++) {
+            Assets.Area a = Assets.areas.get(i);
+            boolean here = live && i == VpetService.vArea;
+            boolean open = live && i <= VpetService.vAreaUnl;
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setPadding((int) (10 * d), (int) (10 * d), (int) (12 * d), (int) (10 * d));
+            GradientDrawable bg = round(here ? 0xFF24456B : CARD, 18);
+            if (here) bg.setStroke((int) (2 * d), ACCENT);
+            card.setBackground(bg);
+
+            ImageView thumb = new ImageView(this);
+            android.graphics.Bitmap tb = Assets.areaBg(this, i);
+            if (tb != null) thumb.setImageDrawable(Assets.crisp(this, tb));
+            thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            thumb.setClipToOutline(true);
+            thumb.setBackground(round(0xFF000000, 12));
+            if (!open) thumb.setAlpha(0.35f);
+            card.addView(thumb, new LinearLayout.LayoutParams((int) (84 * d), (int) (64 * d)));
+
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setPadding((int) (12 * d), 0, (int) (6 * d), 0);
+            TextView n = new TextView(this);
+            n.setText((i + 1) + ". " + a.name);
+            n.setTextColor(open ? Color.WHITE : TEXT2);
+            n.setTextSize(16);
+            n.setTypeface(Typeface.DEFAULT_BOLD);
+            TextView sub = new TextView(this);
+            sub.setText("Jefe: " + Assets.name(a.boss) + "  ·  " + Assets.STAGES[Math.min(a.stage, 6)]);
+            sub.setTextColor(TEXT2);
+            sub.setTextSize(12);
+            texts.addView(n);
+            texts.addView(sub);
+            card.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+            ImageView boss = new ImageView(this);
+            android.graphics.Bitmap bb = Assets.sprite(this, a.boss);
+            if (bb != null) boss.setImageDrawable(Assets.crisp(this, bb));
+            boss.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            if (!open) boss.setAlpha(0.3f);
+            card.addView(boss, new LinearLayout.LayoutParams((int) (48 * d), (int) (48 * d)));
+
+            TextView state = new TextView(this);
+            state.setText(here ? "Aquí" : (open ? "Ir" : "🔒"));
+            state.setTextColor(here ? ACCENT : Color.WHITE);
+            state.setTextSize(14);
+            state.setTypeface(Typeface.DEFAULT_BOLD);
+            state.setGravity(Gravity.CENTER);
+            card.addView(state, new LinearLayout.LayoutParams((int) (46 * d), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            final int idx = i;
+            card.setOnClickListener(v -> {
+                if (!VpetService.connected) { act((byte) 8, (byte) idx); return; }
+                if (idx > VpetService.vAreaUnl) { Toast.makeText(this, "Zona bloqueada: vence antes al jefe de la anterior", Toast.LENGTH_SHORT).show(); return; }
+                if (idx == VpetService.vArea) {
+                    new AlertDialog.Builder(this).setTitle(a.name)
+                            .setItems(new String[]{"Pelear aquí", "Cancelar"}, (dl, w) -> { if (w == 0) act((byte) 9, (byte) 1); })
+                            .show();
+                } else if (act((byte) 8, (byte) idx)) {
+                    Toast.makeText(this, "Llevando a tu Digimon a " + a.name, Toast.LENGTH_SHORT).show();
+                }
+            });
+            mapList.addView(card, wrap());
+        }
+    }
+
+    // ------------------------------------------------------------------ guia de evoluciones
+
+    private View buildGuide() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout l = column();
+        l.addView(title("Guía de evoluciones"));
+        Switch f = new Switch(this);
+        f.setText("Solo mi Digimon (y su línea)");
+        f.setTextColor(Color.WHITE);
+        f.setTextSize(15);
+        f.setChecked(true);
+        f.setPadding((int) (16 * d), (int) (12 * d), (int) (16 * d), (int) (12 * d));
+        f.setBackground(round(CARD, 14));
+        f.setOnCheckedChangeListener((b, on) -> { guideFilter = on; guideFocus = -1; buildGuideList(); });
+        l.addView(f, wrap());
+        guideList = new LinearLayout(this);
+        guideList.setOrientation(LinearLayout.VERTICAL);
+        l.addView(guideList);
+        sv.addView(l);
+        buildGuideList();
+        return sv;
+    }
+
+    private void buildGuideList() {
+        if (guideList == null) return;
+        guideList.removeAllViews();
+        int me = VpetService.vId >= 0 ? VpetService.vId : prefs.getInt("lastId", -1);
+        guideShownFor = VpetService.vId;
+        if (guideFilter || guideFocus >= 0) {
+            int id = guideFocus >= 0 ? guideFocus : me;
+            Assets.Digi g = Assets.byId.get(id);
+            if (g == null) { guideList.addView(note("Conecta el vpet para ver la línea de tu Digimon, o quita el filtro para ver todos.")); return; }
+            if (guideFocus >= 0 && guideFocus != me && me >= 0) {
+                TextView back = button("← Volver a mi Digimon", 0xFF3B4A6B, v -> { guideFocus = -1; buildGuideList(); });
+                guideList.addView(back);
+            }
+            guideList.addView(digiCard(g, id == me));
+            guideList.addView(section("Viene de"));
+            if (g.from.isEmpty()) guideList.addView(note(g.stage == 0 ? "Sale de un huevo." : "—"));
+            for (int f : g.from) {
+                Assets.Digi p = Assets.byId.get(f);
+                if (p == null) continue;
+                String cond = "";
+                for (int k = 0; k < p.evTo.size(); k++) if (p.evTo.get(k)[0] == id) cond = p.evText.get(k);
+                guideList.addView(digiRow(p, cond));
+            }
+            guideList.addView(section("Evoluciona a"));
+            if (g.evTo.isEmpty()) guideList.addView(note("Es su forma final."));
+            for (int k = 0; k < g.evTo.size(); k++) {
+                Assets.Digi n = Assets.byId.get(g.evTo.get(k)[0]);
+                if (n != null) guideList.addView(digiRow(n, g.evText.get(k)));
+            }
+        } else {
+            int lastStage = -1;
+            for (Assets.Digi g : Assets.digis) {
+                if (g.stage != lastStage) { guideList.addView(section(Assets.STAGES[Math.min(g.stage, 6)])); lastStage = g.stage; }
+                guideList.addView(digiRow(g, g.evTo.isEmpty() ? "Forma final" : g.evTo.size() + " evoluciones"));
+            }
+        }
+    }
+
+    private View digiCard(Assets.Digi g, boolean mine) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.HORIZONTAL);
+        c.setGravity(Gravity.CENTER_VERTICAL);
+        c.setPadding((int) (14 * d), (int) (14 * d), (int) (14 * d), (int) (14 * d));
+        GradientDrawable bg = round(0xFF24456B, 20);
+        if (mine) bg.setStroke((int) (2 * d), ACCENT);
+        c.setBackground(bg);
+        ImageView iv = new ImageView(this);
+        android.graphics.Bitmap b = Assets.sprite(this, g.id);
+        if (b != null) iv.setImageDrawable(Assets.crisp(this, b));
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        c.addView(iv, new LinearLayout.LayoutParams((int) (96 * d), (int) (96 * d)));
+        TextView t = new TextView(this);
+        t.setText(g.name + (mine ? "  (el tuyo)" : "") + "\n" + Assets.STAGES[Math.min(g.stage, 6)] + (g.attr.isEmpty() ? "" : "  ·  " + g.attr));
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(17);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setPadding((int) (14 * d), 0, 0, 0);
+        c.addView(t);
+        LinearLayout.LayoutParams lp = wrap();
+        c.setLayoutParams(lp);
+        return c;
+    }
+
+    private View digiRow(Assets.Digi g, String sub) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding((int) (10 * d), (int) (8 * d), (int) (10 * d), (int) (8 * d));
+        r.setBackground(round(CARD, 14));
+        ImageView iv = new ImageView(this);
+        android.graphics.Bitmap b = Assets.sprite(this, g.id);
+        if (b != null) iv.setImageDrawable(Assets.crisp(this, b));
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        r.addView(iv, new LinearLayout.LayoutParams((int) (52 * d), (int) (52 * d)));
+        TextView t = new TextView(this);
+        t.setText(g.name + "\n" + sub);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(14);
+        t.setPadding((int) (12 * d), 0, 0, 0);
+        r.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        r.setOnClickListener(v -> { guideFocus = g.id; buildGuideList(); });
+        r.setLayoutParams(wrap());
+        return r;
+    }
+
+    private TextView section(String s) {
+        TextView tv = new TextView(this);
+        tv.setText(s);
+        tv.setTextColor(ACCENT);
+        tv.setTextSize(15);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding((int) (4 * d), (int) (14 * d), 0, (int) (4 * d));
+        return tv;
+    }
+
+    private TextView note(String s) {
+        TextView tv = new TextView(this);
+        tv.setText(s);
+        tv.setTextColor(TEXT2);
+        tv.setTextSize(14);
+        tv.setPadding((int) (4 * d), (int) (6 * d), 0, (int) (6 * d));
+        return tv;
     }
 
     // ------------------------------------------------------------------ piezas de interfaz

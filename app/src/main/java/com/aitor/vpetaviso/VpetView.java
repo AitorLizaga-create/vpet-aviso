@@ -119,56 +119,28 @@ public class VpetView extends View {
         float[] sm = skyMix(hour);
         float sunset = sm[0], night = sm[1];
 
-        // cielo
-        int topDay = 0xFF6EC6FF, botDay = 0xFFD8F3FF;
-        int topSun = 0xFF7B4BA8, botSun = 0xFFFFB067;
-        int topNight = 0xFF0B1030, botNight = 0xFF2A2F6B;
-        int top = mix(mix(topDay, topSun, sunset), topNight, night);
-        int bot = mix(mix(botDay, botSun, sunset), botNight, night);
-        p.setShader(new LinearGradient(0, 0, 0, h * 0.75f, top, bot, Shader.TileMode.CLAMP));
-        c.drawRect(0, 0, w, h, p);
-        p.setShader(null);
-
-        // estrellas
-        if (night > 0.05f) {
-            for (int i = 0; i < starX.length; i++) {
-                float a = night * (0.55f + 0.45f * (float) Math.sin(t * 2.2f + starPh[i]));
-                p.setColor(Color.argb((int) (255 * a), 255, 255, 230));
-                float r = (i % 5 == 0) ? 4f : 2.5f;
-                c.drawCircle(starX[i] * w, starY[i] * h, r, p);
-            }
-        }
-        // sol o luna
-        float orbX = w * 0.82f, orbY = h * (0.16f + 0.08f * sunset);
-        if (night > 0.5f) {
-            p.setColor(0xFFFFF4C2); c.drawCircle(orbX, orbY, h * 0.065f, p);
-            p.setColor(mix(top, bot, 0.3f)); c.drawCircle(orbX + h * 0.03f, orbY - h * 0.02f, h * 0.055f, p);
+        // fondo: el mismo de casa que tienes elegido en el vpet (pixel art sin suavizar)
+        android.graphics.Bitmap bg = Assets.homeBg(getContext(), VpetService.vHomeBg);
+        if (bg != null) {
+            float sc = Math.max((float) w / bg.getWidth(), (float) h / bg.getHeight());
+            float bw = bg.getWidth() * sc, bh = bg.getHeight() * sc;
+            c.drawBitmap(bg, new Rect(0, 0, bg.getWidth(), bg.getHeight()),
+                    new RectF((w - bw) / 2, (h - bh) / 2, (w + bw) / 2, (h + bh) / 2), sprite);
         } else {
-            p.setColor(sunset > 0.3f ? 0x55FF8A3D : 0x44FFF59D); c.drawCircle(orbX, orbY, h * 0.11f, p);
-            p.setColor(sunset > 0.3f ? 0xFFFF8A3D : 0xFFFFE066); c.drawCircle(orbX, orbY, h * 0.07f, p);
+            p.setColor(0xFF6EC6FF); c.drawRect(0, 0, w, h, p);
         }
-        // nubes
-        if (night < 0.8f) {
-            p.setColor(Color.argb((int) (230 * (1 - night)), 255, 255, 255));
-            for (int i = 0; i < 3; i++) {
-                float cx = ((t * (12 + i * 7) + i * w * 0.45f) % (w + 300)) - 150;
-                float cy = h * (0.12f + 0.1f * i);
-                float s = h * (0.045f + 0.01f * i);
-                c.drawCircle(cx, cy, s, p);
-                c.drawCircle(cx + s * 1.1f, cy - s * 0.4f, s * 1.2f, p);
-                c.drawCircle(cx + s * 2.3f, cy, s, p);
-                c.drawRect(cx, cy, cx + s * 2.3f, cy + s, p);
+        // de noche (o con la luz apagada) se oscurece, como en el vpet
+        boolean lightsOff = live && VpetService.vLights == 0;
+        if (lightsOff) { p.setColor(0xAA05081A); c.drawRect(0, 0, w, h, p); }
+        else if (night > 0.5f) { p.setColor(0x44101040); c.drawRect(0, 0, w, h, p); }
+        if (lightsOff || night > 0.5f) {
+            for (int i = 0; i < starX.length; i += 2) {
+                float a = 0.5f + 0.5f * (float) Math.sin(t * 2.2f + starPh[i]);
+                p.setColor(android.graphics.Color.argb((int) (200 * a), 255, 255, 230));
+                c.drawCircle(starX[i] * w, starY[i] * h * 0.6f, 3f, p);
             }
         }
-        // colinas (dos capas con movimiento lento)
-        hills(c, w, h, h * 0.58f, h * 0.05f, 0.006f, t * 6, mix(0xFF7CCB6B, 0xFF1D3B3A, night));
-        hills(c, w, h, h * 0.68f, h * 0.035f, 0.011f, t * 14 + 200, mix(0xFF4FAE57, 0xFF16302D, night));
-        // suelo
-        float ground = h * 0.80f;
-        p.setColor(mix(0xFF3E8E46, 0xFF10251F, night));
-        c.drawRect(0, ground, w, h, p);
-        p.setColor(mix(0xFF5DBB5E, 0xFF1B3A2E, night));
-        for (int gx = 0; gx < w; gx += 22) c.drawRect(gx, ground, gx + 10, ground + 6, p);
+        float ground = h * 0.86f;
 
         // cacas (dibujo propio)
         int poops = live ? VpetService.vPoops : 0;
@@ -177,7 +149,7 @@ public class VpetView extends View {
         // el Digimon
         int id = VpetService.vId >= 0 ? VpetService.vId : getContext().getSharedPreferences("vpet", 0).getInt("lastId", -1);
         Bitmap[] fr = id >= 0 ? load(id) : null;
-        boolean sleepy = live && VpetService.vCalling == 3;
+        boolean sleepy = live && (VpetService.vCalling == 3 || VpetService.vAsleep != 0);
         boolean dead = live && VpetService.vDead != 0;
         if (live && !sleepy && !dead) {
             if (now > pauseUntil) {
@@ -194,7 +166,7 @@ public class VpetView extends View {
             long ms = (now - start) % Math.max(1, total);
             int k = 0; while (k < du.length - 1 && ms >= du[k]) { ms -= du[k]; k++; }
             Bitmap b = fr[k];
-            float targetH = h * 0.42f;
+            float targetH = h * 0.30f;
             float sc = Math.max(1, Math.round(targetH / b.getHeight()));
             if (b.getWidth() * sc > w * 0.6f) sc = Math.max(1, (float) Math.floor(w * 0.6f / b.getWidth()));
             float bw = b.getWidth() * sc, bh = b.getHeight() * sc;
