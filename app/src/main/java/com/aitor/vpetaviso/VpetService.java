@@ -46,12 +46,17 @@ public class VpetService extends Service {
 
     static final String CH_STATUS = "estado";
     static final String CH_ALERT  = "avisos";
+    static final String CH_ALERT_QUIET = "avisos_sin_vibrar";
     static final int ID_STATUS = 1;
     static final int ID_ALERT  = 2;
 
     /** Texto que muestra la pantalla de la app. */
     static volatile String lastText = "Sin conectar";
     static volatile boolean running = false;
+    static volatile boolean connected = false;
+    // ultimo estado recibido del vpet (para dibujarlo en la app)
+    static volatile int vId = -1, vStage, vHunger, vStrength, vPoops, vSick, vCalling, vLevel, vMistakes, vHour = -1, vMin, vDead;
+    static volatile String vName = "";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private BluetoothAdapter adapter;
@@ -87,6 +92,8 @@ public class VpetService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        connected = false;
+        handler.removeCallbacksAndMessages(null);
         stopScan();
         try { if (gatt != null) { gatt.disconnect(); gatt.close(); } } catch (SecurityException ignored) { }
         gatt = null;
@@ -96,41 +103,48 @@ public class VpetService extends Service {
 
     // ------------------------------------------------------------------ conexion
 
+    private long scanStartedAt = 0;
+
+    /** Busca el vpet sin parar (con filtro, gasta poco) hasta encontrarlo y conectar. */
     private void connectOrScan() {
+        handler.removeCallbacks(scanWatchdog);
+        handler.removeCallbacks(connectTimeout);
+        if (!running) return;
         if (adapter == null || !adapter.isEnabled()) {
             setStatus("Enciende el Bluetooth del móvil");
             handler.postDelayed(this::connectOrScan, 10000);
             return;
         }
-        String addr = prefs.getString("addr", null);
-        if (addr != null) {
-            // ya lo conocemos: autoConnect espera en segundo plano a que este cerca
-            try {
-                BluetoothDevice dev = adapter.getRemoteDevice(addr);
-                setStatus("Esperando a tu vpet…");
-                gatt = dev.connectGatt(this, true, gattCb, BluetoothDevice.TRANSPORT_LE);
-            } catch (SecurityException | IllegalArgumentException e) {
-                prefs.edit().remove("addr").apply();
-                startScan();
-            }
-        } else {
-            startScan();
-        }
+        startScan();
     }
 
     private void startScan() {
         BluetoothLeScanner sc = adapter.getBluetoothLeScanner();
         if (sc == null) { handler.postDelayed(this::connectOrScan, 5000); return; }
+        stopScan();
         ScanFilter f = new ScanFilter.Builder().setServiceUuid(new ParcelUuid(SERVICE_UUID)).build();
-        ScanSettings st = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build();
+        ScanSettings st = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build();
         try {
             sc.startScan(Collections.singletonList(f), st, scanCb);
             scanning = true;
+            scanStartedAt = System.currentTimeMillis();
             setStatus("Buscando tu vpet… (enciéndelo y acércalo)");
+            // Android corta las busquedas largas: la reiniciamos cada 10 minutos
+            handler.postDelayed(scanWatchdog, 10 * 60 * 1000);
         } catch (SecurityException e) {
             setStatus("Falta el permiso de Bluetooth: abre la app y dale a Conectar");
         }
     }
+
+    private final Runnable scanWatchdog = () -> { if (scanning) startScan(); };
+
+    /** Si conectar se queda colgado, cerramos y volvemos a buscar. */
+    private final Runnable connectTimeout = () -> {
+        if (connected) return;
+        try { if (gatt != null) gatt.close(); } catch (SecurityException ignored) { }
+        gatt = null;
+        connectOrScan();
+    };
 
     private void stopScan() {
         if (!scanning || adapter == null) return;
@@ -139,17 +153,22 @@ public class VpetService extends Service {
             if (sc != null) sc.stopScan(scanCb);
         } catch (SecurityException ignored) { }
         scanning = false;
+        handler.removeCallbacks(scanWatchdog);
     }
 
     private final ScanCallback scanCb = new ScanCallback() {
         @Override
         public void onScanResult(int type, ScanResult r) {
             if (!scanning) return;
+            String saved = prefs.getString("addr", null);
+            String addr = r.getDevice().getAddress();
+            if (saved != null && !saved.equals(addr)) return;     // es otro vpet
             stopScan();
-            prefs.edit().putString("addr", r.getDevice().getAddress()).apply();
+            prefs.edit().putString("addr", addr).apply();
             try {
                 setStatus("Conectando…");
                 gatt = r.getDevice().connectGatt(VpetService.this, false, gattCb, BluetoothDevice.TRANSPORT_LE);
+                handler.postDelayed(connectTimeout, 15000);
             } catch (SecurityException e) {
                 setStatus("Falta el permiso de Bluetooth");
             }
@@ -161,13 +180,17 @@ public class VpetService extends Service {
         public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
             try {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    handler.removeCallbacks(connectTimeout);
+                    connected = true;
                     setStatus("Conectado, leyendo…");
                     g.requestMtu(64);
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    setStatus("Vpet fuera de alcance, esperando…");
+                    connected = false;
+                    setStatus("Vpet fuera de alcance o apagado, buscando…");
                     g.close();
                     if (gatt == g) gatt = null;
-                    if (running) handler.postDelayed(VpetService.this::connectOrScan, 3000);
+                    // vuelve a buscar solo: al encender el vpet se reconecta sin tocar nada
+                    if (running) handler.postDelayed(VpetService.this::connectOrScan, 1000);
                 }
             } catch (SecurityException ignored) { }
         }
@@ -239,6 +262,10 @@ public class VpetService extends Service {
         int calling = v[7], level = v[8] & 0xff, mistakes = v[9] & 0xff, hh = v[10], mm = v[11], dead = v[12];
         String name = new String(v, 13, v.length - 13, StandardCharsets.US_ASCII);
 
+        vId = v[1] & 0xff; vStage = stage; vHunger = hunger; vStrength = strength; vPoops = poops; vSick = sick;
+        vCalling = calling; vLevel = level; vMistakes = mistakes; vHour = hh; vMin = mm; vDead = dead; vName = name;
+        prefs.edit().putInt("lastId", vId).putString("lastName", name).apply();
+
         String st = stage < STAGES.length ? STAGES[stage] : "";
         StringBuilder sb = new StringBuilder();
         sb.append(name).append(" (").append(st).append(", nv ").append(level).append(")\n");
@@ -282,8 +309,11 @@ public class VpetService extends Service {
         NotificationChannel a = new NotificationChannel(CH_ALERT, "Avisos del Digimon", NotificationManager.IMPORTANCE_HIGH);
         a.enableVibration(true);
         a.setVibrationPattern(new long[]{0, 300, 150, 300, 150, 600});
+        NotificationChannel q = new NotificationChannel(CH_ALERT_QUIET, "Avisos sin vibrar", NotificationManager.IMPORTANCE_HIGH);
+        q.enableVibration(false);
         nm.createNotificationChannel(s);
         nm.createNotificationChannel(a);
+        nm.createNotificationChannel(q);
     }
 
     private PendingIntent openApp() {
@@ -310,7 +340,9 @@ public class VpetService extends Service {
     }
 
     private void alert(String title, String text) {
-        Notification n = new Notification.Builder(this, CH_ALERT)
+        addLog(title + ": " + text);
+        boolean vib = prefs.getBoolean("vibrate", true);
+        Notification n = new Notification.Builder(this, vib ? CH_ALERT : CH_ALERT_QUIET)
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentTitle(title)
                 .setContentText(text)
@@ -323,6 +355,16 @@ public class VpetService extends Service {
         } catch (SecurityException ignored) { }
     }
 
+    private void addLog(String line) {
+        String time = new java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale.getDefault()).format(new java.util.Date());
+        String old = prefs.getString("log", "");
+        String all = time + "  " + line + (old.isEmpty() ? "" : "\n" + old);
+        String[] lines = all.split("\n");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < Math.min(lines.length, 50); i++) { if (i > 0) sb.append('\n'); sb.append(lines[i]); }
+        prefs.edit().putString("log", sb.toString()).apply();
+    }
+
     private void cancelAlert() {
         getSystemService(NotificationManager.class).cancel(ID_ALERT);
     }
@@ -330,5 +372,9 @@ public class VpetService extends Service {
     /** Olvida el vpet guardado (para emparejar otro). */
     static void forget(Context ctx) {
         ctx.getSharedPreferences("vpet", MODE_PRIVATE).edit().remove("addr").apply();
+    }
+
+    static String log(Context ctx) {
+        return ctx.getSharedPreferences("vpet", MODE_PRIVATE).getString("log", "");
     }
 }
