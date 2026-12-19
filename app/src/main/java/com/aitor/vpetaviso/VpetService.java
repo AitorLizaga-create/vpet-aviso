@@ -70,6 +70,8 @@ public class VpetService extends Service {
     private BluetoothGatt gatt;
     private boolean scanning = false;
     private int lastCalling = 0, lastSick = 0, lastDead = 0;
+    private long lastPacketMs = 0, lastCallAlertMs = 0, lastDiscLogMs = 0;
+    private static final long REPEAT_CALL_MS = 10 * 60 * 1000;   // si sigue llamando, recuerda cada 10 min
     private SharedPreferences prefs;
 
     @Override public IBinder onBind(Intent intent) { return null; }
@@ -113,6 +115,19 @@ public class VpetService extends Service {
     // ------------------------------------------------------------------ conexion
 
     private long scanStartedAt = 0;
+
+    /** El vpet manda su estado al menos cada minuto: si en 2,5 min no llega nada, la conexion esta muerta. */
+    private final Runnable staleCheck = new Runnable() {
+        @Override public void run() {
+            if (!connected) return;
+            if (System.currentTimeMillis() - lastPacketMs > 150000) {
+                addLog("⚠️ Sin datos del vpet: reconectando");
+                try { if (gatt != null) gatt.disconnect(); } catch (SecurityException ignored) { }
+            } else {
+                handler.postDelayed(this, 60000);
+            }
+        }
+    };
 
     /** Busca el vpet sin parar (con filtro, gasta poco) hasta encontrarlo y conectar. */
     private void connectOrScan() {
@@ -191,10 +206,16 @@ public class VpetService extends Service {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     handler.removeCallbacks(connectTimeout);
                     connected = true;
+                    lastPacketMs = System.currentTimeMillis();
+                    addLog("🔵 Conectado al vpet");
+                    handler.removeCallbacks(staleCheck);
+                    handler.postDelayed(staleCheck, 60000);
                     setStatus("Conectado, leyendo…");
                     g.requestMtu(64);
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     connected = false;
+                    handler.removeCallbacks(staleCheck);
+                    if (System.currentTimeMillis() - lastDiscLogMs > 60000) { addLog("⚪ Desconectado del vpet"); lastDiscLogMs = System.currentTimeMillis(); }
                     handler.post(() -> { outbox.clear(); writing = false; });
                     setStatus("Vpet fuera de alcance o apagado, buscando…");
                     g.close();
@@ -301,7 +322,12 @@ public class VpetService extends Service {
         if (dead != 0) sb = new StringBuilder(name + " ha muerto…");
         setStatus(sb.toString());
 
-        if (calling != 0 && lastCalling == 0) alert(name + " te llama", reason(calling));
+        lastPacketMs = System.currentTimeMillis();
+        long nowMs = lastPacketMs;
+        if (calling != 0 && (lastCalling == 0 || nowMs - lastCallAlertMs > REPEAT_CALL_MS)) {
+            alert(name + " te llama", reason(calling));
+            lastCallAlertMs = nowMs;
+        }
         if (sick != 0 && lastSick == 0) alert(name + " está enfermo", "Dale la medicina");
         if (dead != 0 && lastDead == 0) alert(name + " ha muerto", "Empieza con un huevo nuevo");
         if (calling == 0 && lastCalling != 0 && sick == 0) cancelAlert();
@@ -432,6 +458,13 @@ public class VpetService extends Service {
         java.util.Calendar cal = java.util.Calendar.getInstance();
         send((byte) 1, (byte) cal.get(java.util.Calendar.HOUR_OF_DAY), (byte) cal.get(java.util.Calendar.MINUTE),
                 (byte) cal.get(java.util.Calendar.SECOND));
+    }
+
+    /** Notificacion de prueba (boton en Ajustes). */
+    static void testAlert(Context ctx) {
+        VpetService s = instance;
+        if (s != null) { s.alert("Prueba de aviso", "Si ves y notas esto, los avisos funcionan"); return; }
+        NotificationManagerHelper.test(ctx);
     }
 
     static String log(Context ctx) {

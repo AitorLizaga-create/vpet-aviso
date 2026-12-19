@@ -184,6 +184,11 @@ public class MainActivity extends Activity {
         vib.setOnCheckedChangeListener((btn, on) -> prefs.edit().putBoolean("vibrate", on).apply());
         l.addView(vib, wrap());
 
+        l.addView(button("🔔 Probar un aviso", 0xFF2E5B8A, v -> VpetService.testAlert(this)));
+        l.addView(button("Notificaciones de la app", 0xFF3B4A6B, v -> {
+            Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+            startActivity(i);
+        }));
         l.addView(button("Batería: que no cierre la app", 0xFF8A5A2B, v ->
                 startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())))));
 
