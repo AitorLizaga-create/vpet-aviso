@@ -142,7 +142,14 @@ public class VpetService extends Service {
             handler.postDelayed(this::connectOrScan, 10000);
             return;
         }
-        startScan();
+        // si ya lo conocemos, Android lo espera en segundo plano (funciona con la pantalla apagada)
+        String addr = prefs.getString("addr", null);
+        if (addr != null && gatt == null) {
+            try {
+                gatt = adapter.getRemoteDevice(addr).connectGatt(this, true, gattCb, BluetoothDevice.TRANSPORT_LE);
+            } catch (SecurityException | IllegalArgumentException ignored) { gatt = null; }
+        }
+        startScan();      // y a la vez lo buscamos, por si la espera automatica tarda
     }
 
     private void startScan() {
@@ -191,8 +198,11 @@ public class VpetService extends Service {
             String addr = r.getDevice().getAddress();
             if (saved != null && !saved.equals(addr)) return;     // es otro vpet
             stopScan();
+            if (connected) return;
             prefs.edit().putString("addr", addr).apply();
             try {
+                // cerramos la espera automatica (si la habia) y conectamos directo, que es mas rapido
+                if (gatt != null) { try { gatt.close(); } catch (SecurityException ignored) { } gatt = null; }
                 setStatus("Conectando…");
                 gatt = r.getDevice().connectGatt(VpetService.this, false, gattCb, BluetoothDevice.TRANSPORT_LE);
                 handler.postDelayed(connectTimeout, 15000);
@@ -208,12 +218,15 @@ public class VpetService extends Service {
             try {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     handler.removeCallbacks(connectTimeout);
+                    stopScan();
+                    if (gatt != g) { try { if (gatt != null) gatt.close(); } catch (SecurityException ignored) { } gatt = g; }
                     connected = true;
                     lastPacketMs = System.currentTimeMillis();
                     addLog("🔵 Conectado al vpet");
                     handler.removeCallbacks(staleCheck);
                     handler.postDelayed(staleCheck, 60000);
                     setStatus("Conectado, leyendo…");
+                    g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED);
                     g.requestMtu(64);
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     connected = false;
