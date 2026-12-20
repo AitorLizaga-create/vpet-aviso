@@ -219,12 +219,15 @@ public class VpetService extends Service {
                     addLog("🔵 Conectado al vpet");
                     handler.removeCallbacks(staleCheck);
                     handler.postDelayed(staleCheck, 60000);
+                    handler.removeCallbacks(periodicRead);
+                    handler.postDelayed(periodicRead, 30000);
                     setStatus("Conectado, leyendo…");
                     discoverTries = 0;
                     handler.postDelayed(() -> { try { g.discoverServices(); } catch (SecurityException ignored) { } }, 600);
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     connected = false;
                     handler.removeCallbacks(staleCheck);
+                    handler.removeCallbacks(periodicRead);
                     if (System.currentTimeMillis() - lastDiscLogMs > 60000) { addLog("⚪ Desconectado del vpet"); lastDiscLogMs = System.currentTimeMillis(); }
                     handler.post(() -> { outbox.clear(); writing = false; });
                     setStatus("Vpet fuera de alcance o apagado, buscando…");
@@ -294,6 +297,27 @@ public class VpetService extends Service {
     };
 
     private int discoverTries = 0;
+    private long lastFullRead = 0;
+
+    /** Lee el estado completo del vpet (sirve aunque el mensaje no quepa en una notificacion). */
+    private void requestFullRead() {
+        long now = System.currentTimeMillis();
+        if (now - lastFullRead < 1500 || gatt == null || writing) return;
+        lastFullRead = now;
+        BluetoothGattService svc = gatt.getService(SERVICE_UUID);
+        BluetoothGattCharacteristic c = svc != null ? svc.getCharacteristic(STATUS_UUID) : null;
+        if (c == null) return;
+        try { gatt.readCharacteristic(c); } catch (SecurityException ignored) { }
+    }
+
+    /** Red de seguridad: relee el estado entero cada 30 s mientras este conectado. */
+    private final Runnable periodicRead = new Runnable() {
+        @Override public void run() {
+            if (!connected) return;
+            requestFullRead();
+            handler.postDelayed(this, 30000);
+        }
+    };
 
     /** Borra la cache de servicios de Android para este aparato (metodo oculto, pero estable). */
     private static void refreshCache(BluetoothGatt g) {
@@ -335,6 +359,10 @@ public class VpetService extends Service {
             vHomeBg = v[13] & 0xff; vArea = v[14] & 0xff; vAreaUnl = v[15] & 0xff; vLights = v[16]; vAsleep = v[17];
             vBattery = v[18] & 0xff;
         }
+        if (v[0] == 3 && (v.length < 20 || v.length < 20 + (v[19] & 0xff) + 4)) {
+            requestFullRead();          // llego recortado: lo pedimos entero
+            return;
+        }
         if (v[0] == 3 && v.length >= 20) {
             int n = v[19] & 0xff, o = 20;
             name = new String(v, o, Math.min(n, v.length - o), StandardCharsets.US_ASCII);
@@ -354,7 +382,8 @@ public class VpetService extends Service {
 
         vId = v[1] & 0xff; vStage = stage; vHunger = hunger; vStrength = strength; vPoops = poops; vSick = sick;
         vCalling = calling; vLevel = level; vMistakes = mistakes; vHour = hh; vMin = mm; vDead = dead; vName = name;
-        prefs.edit().putInt("lastId", vId).putString("lastName", name).apply();
+        if (!name.isEmpty()) prefs.edit().putInt("lastId", vId).putString("lastName", name).apply();
+        else { Assets.load(this); name = Assets.name(vId); }     // por si acaso: nombre segun el numero
 
         String st = stage < STAGES.length ? STAGES[stage] : "";
         StringBuilder sb = new StringBuilder();
