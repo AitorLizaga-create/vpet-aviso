@@ -58,8 +58,13 @@ public class MainActivity extends Activity {
             stats.invalidate();
             updateHeader();
             if (VpetService.vMsgSeq != shownMsgSeq) {
-                if (shownMsgSeq != -1 && System.currentTimeMillis() < expectReplyUntil) showReply(VpetService.vMsg);
+                if (shownMsgSeq != -1 && System.currentTimeMillis() < expectReplyUntil) { showReply(VpetService.vMsg); expectReplyUntil = 0; }
                 shownMsgSeq = VpetService.vMsgSeq;
+            } else if (expectReplyUntil != 0 && System.currentTimeMillis() > expectReplyUntil) {
+                // la orden no tuvo respuesta: lo decimos en vez de no hacer nada
+                expectReplyUntil = 0;
+                String e = VpetService.lastSendError;
+                showReply(e.isEmpty() ? "No hubo respuesta del vpet, prueba otra vez" : e);
             }
             String log = VpetService.log(MainActivity.this);
             alertsText.setText(log.isEmpty() ? "Aún no hay avisos.\n\nCuando tu Digimon te llame, enferme o muera, aparecerá aquí." : log);
@@ -202,7 +207,7 @@ public class MainActivity extends Activity {
 
     private void showReply(String msg) {
         if (msg == null || msg.isEmpty()) return;
-        boolean bad = msg.startsWith("No") || msg.startsWith("Esta") || msg.startsWith("Es ") || msg.startsWith("Ocupado")
+        boolean bad = msg.startsWith("No") || msg.startsWith("El vpet") || msg.startsWith("Esta") || msg.startsWith("Es ") || msg.startsWith("Ocupado")
                 || msg.startsWith("Zona bloq") || msg.startsWith("Aun");
         if (bad) Sfx.error(this); else if (msg.contains("PERFECTO")) Sfx.fanfare(this); else Sfx.ok(this);
         banner.setText((bad ? "⚠️ " : "✅ ") + msg);

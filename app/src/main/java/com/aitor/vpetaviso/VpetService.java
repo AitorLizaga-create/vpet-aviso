@@ -67,6 +67,7 @@ public class VpetService extends Service {
     // las ordenes se mandan de una en una (Bluetooth no admite dos escrituras a la vez)
     private final java.util.ArrayDeque<byte[]> outbox = new java.util.ArrayDeque<>();
     private boolean writing = false;
+    static volatile String lastSendError = "";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private BluetoothAdapter adapter;
@@ -142,14 +143,7 @@ public class VpetService extends Service {
             handler.postDelayed(this::connectOrScan, 10000);
             return;
         }
-        // si ya lo conocemos, Android lo espera en segundo plano (funciona con la pantalla apagada)
-        String addr = prefs.getString("addr", null);
-        if (addr != null && gatt == null) {
-            try {
-                gatt = adapter.getRemoteDevice(addr).connectGatt(this, true, gattCb, BluetoothDevice.TRANSPORT_LE);
-            } catch (SecurityException | IllegalArgumentException ignored) { gatt = null; }
-        }
-        startScan();      // y a la vez lo buscamos, por si la espera automatica tarda
+        startScan();
     }
 
     private void startScan() {
@@ -226,8 +220,8 @@ public class VpetService extends Service {
                     handler.removeCallbacks(staleCheck);
                     handler.postDelayed(staleCheck, 60000);
                     setStatus("Conectado, leyendo…");
-                    g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED);
-                    g.requestMtu(64);
+                    discoverTries = 0;
+                    handler.postDelayed(() -> { try { g.discoverServices(); } catch (SecurityException ignored) { } }, 600);
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     connected = false;
                     handler.removeCallbacks(staleCheck);
@@ -237,36 +231,30 @@ public class VpetService extends Service {
                     g.close();
                     if (gatt == g) gatt = null;
                     // vuelve a buscar solo: al encender el vpet se reconecta sin tocar nada
-                    if (running) handler.postDelayed(VpetService.this::connectOrScan, 1000);
+                    if (running) handler.postDelayed(VpetService.this::connectOrScan, 1500);
                 }
             } catch (SecurityException ignored) { }
         }
 
         @Override
         public void onMtuChanged(BluetoothGatt g, int mtu, int status) {
-            try { g.discoverServices(); } catch (SecurityException ignored) { }
+            enableNotifications(g);
         }
 
         @Override
         public void onServicesDiscovered(BluetoothGatt g, int status) {
             BluetoothGattService svc = g.getService(SERVICE_UUID);
-            if (svc == null) { setStatus("Este aparato no es tu vpet"); return; }
-            BluetoothGattCharacteristic c = svc.getCharacteristic(STATUS_UUID);
-            if (c == null) return;
-            try {
-                g.setCharacteristicNotification(c, true);
-                BluetoothGattDescriptor d = c.getDescriptor(CCCD_UUID);
-                if (d != null) {
-                    if (Build.VERSION.SDK_INT >= 33) {
-                        g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
-                    } else {
-                        d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
-                        g.writeDescriptor(d);
-                    }
-                } else {
-                    g.readCharacteristic(c);
-                }
-            } catch (SecurityException ignored) { }
+            boolean ok = svc != null && svc.getCharacteristic(STATUS_UUID) != null;
+            boolean hasCmd = ok && svc.getCharacteristic(CMD_UUID) != null;
+            if ((!ok || !hasCmd) && discoverTries < 3) {
+                // Android guarda la lista de servicios antigua: la borramos y volvemos a pedirla
+                discoverTries++;
+                refreshCache(g);
+                handler.postDelayed(() -> { try { g.discoverServices(); } catch (SecurityException ignored) { } }, 700);
+                return;
+            }
+            if (!ok) { setStatus("No encuentro el servicio del vpet: apágalo y enciéndelo"); return; }
+            try { g.requestMtu(64); } catch (SecurityException e) { enableNotifications(g); }
         }
 
         @Override
@@ -304,6 +292,34 @@ public class VpetService extends Service {
             if (Build.VERSION.SDK_INT < 33) handle(c.getValue());
         }
     };
+
+    private int discoverTries = 0;
+
+    /** Borra la cache de servicios de Android para este aparato (metodo oculto, pero estable). */
+    private static void refreshCache(BluetoothGatt g) {
+        try { g.getClass().getMethod("refresh").invoke(g); } catch (Exception ignored) { }
+    }
+
+    private void enableNotifications(BluetoothGatt g) {
+        BluetoothGattService svc = g.getService(SERVICE_UUID);
+        if (svc == null) return;
+        BluetoothGattCharacteristic c = svc.getCharacteristic(STATUS_UUID);
+        if (c == null) return;
+        try {
+            g.setCharacteristicNotification(c, true);
+            BluetoothGattDescriptor d = c.getDescriptor(CCCD_UUID);
+            if (d != null) {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                } else {
+                    d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                    g.writeDescriptor(d);
+                }
+            } else {
+                g.readCharacteristic(c);
+            }
+        } catch (SecurityException ignored) { }
+    }
 
     // ------------------------------------------------------------------ datos del vpet
 
@@ -459,6 +475,7 @@ public class VpetService extends Service {
     static boolean send(byte... cmd) {
         VpetService s = instance;
         if (s == null || !connected || version < 2) return false;
+        lastSendError = "";
         s.handler.post(() -> { s.outbox.add(cmd); s.flush(); });
         return true;
     }
@@ -467,7 +484,13 @@ public class VpetService extends Service {
         if (writing || outbox.isEmpty() || gatt == null) return;
         BluetoothGattService svc = gatt.getService(SERVICE_UUID);
         BluetoothGattCharacteristic c = svc != null ? svc.getCharacteristic(CMD_UUID) : null;
-        if (c == null) { outbox.clear(); return; }
+        if (c == null) {
+            outbox.clear();
+            lastSendError = "El vpet no acepta órdenes: actualiza su firmware o reconecta";
+            discoverTries = 0; refreshCache(gatt);
+            try { gatt.discoverServices(); } catch (SecurityException ignored) { }
+            return;
+        }
         byte[] data = outbox.poll();
         try {
             writing = true;
